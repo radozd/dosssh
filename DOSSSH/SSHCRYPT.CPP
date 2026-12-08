@@ -1613,7 +1613,7 @@ static unsigned char SshXtime(unsigned char x);
 	"xor al, ah" \
 	parm [al] value [al] modify exact [ax] nomemory;
 
-static void SshAesExpand(unsigned char w[176], const unsigned char key[16])
+void SSHCRYPT_AES::Expand(unsigned char w[176], const unsigned char key[16])
 {
 	memcpy(w, key, 16);
 
@@ -1638,7 +1638,7 @@ static void SshAesExpand(unsigned char w[176], const unsigned char key[16])
 void SSHCRYPT_AES::EncryptBlock(unsigned char b[16]) const
 {
 	for( int i = 0; i < 16; i++ )
-		b[i] ^= round[i];
+		b[i] ^= _round[i];
 	
 	for( int r = 1; r <= 10; r++ )
 	{
@@ -1678,40 +1678,40 @@ void SSHCRYPT_AES::EncryptBlock(unsigned char b[16]) const
 			}
 		}
 		for( int i = 0; i < 16; i++ )
-			b[i] ^= round[16*r + i];
+			b[i] ^= _round[16*r + i];
 	}
 }
 
 void SSHCRYPT_AES::Init(const unsigned char key[16], const unsigned char iv[16])
 {
-	SshAesExpand(round, key);
-	memcpy(counter, iv, 16);
-	memset(block, 0, 16);
-	used = 16;
+	Expand(_round, key);
+	memcpy(_counter, iv, 16);
+	memset(_block, 0, 16);
+	_used = 16;
 }
 
 void SSHCRYPT_AES::Xor(unsigned char *p, size_t length)
 {
 	while( length )
 	{
-		if( used == 16 )
+		if( _used == 16 )
 		{
-			memcpy(block, counter, 16);
-			EncryptBlock(block);
+			memcpy(_block, _counter, 16);
+			EncryptBlock(_block);
 			for( int j = 16; j > 0; j-- )
 			{
-				counter[j - 1]++;
-				if( counter[j - 1] )
+				_counter[j - 1]++;
+				if( _counter[j - 1] )
 					break;
 			}
-			used = 0;
+			_used = 0;
 		}
-		size_t count = 16 - used;
+		size_t count = 16 - _used;
 		if( count > length )
 			count = length;
 		for( size_t i = 0; i < count; i++ )
-			p[i] ^= block[used + i];
-		used += count;
+			p[i] ^= _block[_used + i];
+		_used += count;
 		p += count;
 		length -= count;
 	}
@@ -1721,24 +1721,24 @@ void SSHCRYPT_AES::Xor(unsigned char *p, size_t length)
 void SSHCRYPT_RNG::Update(const unsigned char *seed, size_t length)
 {
 	unsigned char msg[97];
-	memcpy(msg, value, 32);
+	memcpy(msg, _value, 32);
 	msg[32] = 0;
 	if( length )
 		memcpy(msg + 33, seed, length);
 
 	unsigned char next[32];
-	Sha256HMAC(key, 32, msg, 33 + length, next);
-	memcpy(key, next, 32);
-	Sha256HMAC(key, 32, value, 32, next);
-	memcpy(value, next, 32);
+	Sha256HMAC(_key, 32, msg, 33 + length, next);
+	memcpy(_key, next, 32);
+	Sha256HMAC(_key, 32, _value, 32, next);
+	memcpy(_value, next, 32);
 	if( length )
 	{
 		msg[32] = 1;
-		memcpy(msg, value, 32);
-		Sha256HMAC(key, 32, msg, 33 + length, next);
-		memcpy(key, next, 32);
-		Sha256HMAC(key, 32, value, 32, next);
-		memcpy(value, next, 32);
+		memcpy(msg, _value, 32);
+		Sha256HMAC(_key, 32, msg, 33 + length, next);
+		memcpy(_key, next, 32);
+		Sha256HMAC(_key, 32, _value, 32, next);
+		memcpy(_value, next, 32);
 	}
 	SshCrypt::Zero(msg, sizeof(msg));
 	SshCrypt::Zero(next, sizeof(next));
@@ -1747,22 +1747,22 @@ void SSHCRYPT_RNG::Update(const unsigned char *seed, size_t length)
 void SSHCRYPT_RNG::Init(const unsigned char seed[64])
 {
 	memset(this, 0, sizeof(*this));
-	memset(value, 1, 32);
+	memset(_value, 1, 32);
 	Update(seed, 64);
-	paddingUsed = sizeof(padding);
-	initialized = true;
+	_paddingUsed = sizeof(_padding);
+	_initialized = true;
 }
 
 bool SSHCRYPT_RNG::Generate(unsigned char *p, size_t len)
 {
-	if( !initialized || len == 0 )
+	if( !_initialized || len == 0 )
 		return false;
 
 	unsigned char next[32];
 	while( len )
 	{
-		Sha256HMAC(key, 32, value, 32, next);
-		memcpy(value, next, 32);
+		Sha256HMAC(_key, 32, _value, 32, next);
+		memcpy(_value, next, 32);
 		size_t size = len < 32 ? len : 32;
 		memcpy(p, next, size);
 		p += size;
@@ -1778,13 +1778,13 @@ void SSHCRYPT_RNG::GeneratePadding(unsigned char *p, size_t len)
 	if( len == 0 )
 		return;
 
-		if( paddingUsed + len > sizeof(padding) )
+	if( _paddingUsed + len > sizeof(_padding) )
 	{
-		Generate(padding, sizeof(padding));
-		paddingUsed = 0;
+		Generate(_padding, sizeof(_padding));
+		_paddingUsed = 0;
 	}
-	memcpy(p, padding + paddingUsed, len);
-	paddingUsed += len;
+	memcpy(p, _padding + _paddingUsed, len);
+	_paddingUsed += len;
 }
 
 void SSHCRYPT_RNG::Clear()

@@ -43,6 +43,11 @@ public:
 	static bool Initialize(SSHCRYPT_RNG &rng, const char *programPath);
 
 private:
+	void AddDosVolumeSerial(unsigned char drive);
+	unsigned int CollectDisk(unsigned char drive, int maxSamples);
+	void CollectMachineState();
+	bool CollectInput();
+
 	Sha256State _hash;
 	unsigned int _samples;
 };

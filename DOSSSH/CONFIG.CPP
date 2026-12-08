@@ -47,7 +47,7 @@ static const char s_keyType[] = " ssh-ed25519 ";
 
 // DOS 21h/36h reports FFFFh in AX if the specified drive is invalid.
 // This is a one-based drive number: 1=A, 2=B, 3=C.
-static bool SshDataDrive(int drive)
+bool SshData::DriveExists(int drive)
 {
 	union REGS regs;
 	memset(&regs, 0, sizeof(regs));
@@ -60,9 +60,9 @@ static bool SshDataDrive(int drive)
 bool SshData::Select(unsigned char launchedDrive)
 {
 	unsigned char drive = 2;
-	if( !SshDataDrive(3) )
+	if( !DriveExists(3) )
 	{
-		if( launchedDrive > 1u || !SshDataDrive((int)launchedDrive + 1) )
+		if( launchedDrive > 1u || !DriveExists((int)launchedDrive + 1) )
 			return false;
 		drive = launchedDrive;
 	}
@@ -78,7 +78,7 @@ unsigned char SshData::Drive()
 	return (unsigned char)(s_dataPath[0] - 'A');
 }
 
-static int SshDataReadLine(FILE *file, char *line, size_t capacity)
+int SshData::ReadLine(FILE *file, char *line, size_t capacity)
 {
 	if( capacity < 3 || capacity > (size_t)INT_MAX )
 		return 0;
@@ -99,7 +99,7 @@ static int SshDataReadLine(FILE *file, char *line, size_t capacity)
 	return 1;
 }
 
-static int SshDataHexDigit(char ch)
+int SshData::HexDigit(char ch)
 {
 	if( ch >= '0' && ch <= '9' )
 		return ch - '0';
@@ -110,15 +110,15 @@ static int SshDataHexDigit(char ch)
 	return -1;
 }
 
-static bool SshDataReadSeed(const char *line, unsigned char seed[64])
+bool SshData::ReadSeed(const char *line, unsigned char seed[64])
 {
 	if( strlen(line) != SSHDATA_SEED_HEX )
 		return false;
 
 	for( size_t i = 0; i < 64; i++ )
 	{
-		int high = SshDataHexDigit(line[2*i]);
-		int low = SshDataHexDigit(line[2*i + 1]);
+		int high = HexDigit(line[2*i]);
+		int low = HexDigit(line[2*i + 1]);
 		if( high < 0 || low < 0 )
 			return false;
 		seed[i] = (unsigned char)((high << 4) | low);
@@ -126,7 +126,7 @@ static bool SshDataReadSeed(const char *line, unsigned char seed[64])
 	return true;
 }
 
-static bool SshDataWriteSeed(FILE *file, const unsigned char seed[64])
+bool SshData::WriteSeed(FILE *file, const unsigned char seed[64])
 {
 	static const char digits[] = "0123456789ABCDEF";
 	char line[129];
@@ -141,7 +141,7 @@ static bool SshDataWriteSeed(FILE *file, const unsigned char seed[64])
 	return ok;
 }
 
-static int SshDataBase64Digit(char ch)
+int SshData::Base64Digit(char ch)
 {
 	if( !ch )
 		return -1;
@@ -149,22 +149,22 @@ static int SshDataBase64Digit(char ch)
 	return p ? (int)(p - s_base64) : -1;
 }
 
-static bool SshDataKeyValid(const unsigned char *key)
+bool SshData::KeyValid(const unsigned char *key)
 {
 	return memcmp(key, "\0\0\0\013ssh-ed25519\0\0\0\040", 19) == 0;
 }
 
-static bool SshDataReadKey(const char *text, unsigned char key[51])
+bool SshData::ReadKey(const char *text, unsigned char key[51])
 {
 	if( strlen(text) != SSHDATA_KEY_BASE64 )
 		return false;
 
 	for( size_t i = 0; i < 17; i++ )
 	{
-		int a = SshDataBase64Digit(text[4*i]);
-		int b = SshDataBase64Digit(text[4*i + 1]);
-		int c = SshDataBase64Digit(text[4*i + 2]);
-		int d = SshDataBase64Digit(text[4*i + 3]);
+		int a = Base64Digit(text[4*i]);
+		int b = Base64Digit(text[4*i + 1]);
+		int c = Base64Digit(text[4*i + 2]);
+		int d = Base64Digit(text[4*i + 3]);
 		if( a < 0 || b < 0 || c < 0 || d < 0 )
 			return false;
 
@@ -172,10 +172,10 @@ static bool SshDataReadKey(const char *text, unsigned char key[51])
 		key[3*i + 1] = (unsigned char)((b << 4) | (c >> 2));
 		key[3*i + 2] = (unsigned char)((c << 6) | d);
 	}
-	return SshDataKeyValid(key);
+	return KeyValid(key);
 }
 
-static void SshDataWriteBase64(const unsigned char key[51], char text[69])
+void SshData::WriteBase64(const unsigned char key[51], char text[69])
 {
 	for( size_t i = 0, j = 0; i < 51; i += 3, j += 4 )
 	{
@@ -190,7 +190,7 @@ static void SshDataWriteBase64(const unsigned char key[51], char text[69])
 	text[SSHDATA_KEY_BASE64] = '\0';
 }
 
-static bool SshDataHostName(char output[144], const char *host, unsigned int port)
+bool SshData::HostName(char output[144], const char *host, unsigned int port)
 {
 	if( !host || !host[0] || port == 0 )
 		return false;
@@ -222,7 +222,7 @@ static bool SshDataHostName(char output[144], const char *host, unsigned int por
 	return true;
 }
 
-static bool SshDataStoredName(const char *name, size_t length)
+bool SshData::StoredName(const char *name, size_t length)
 {
 	if( length == 0 || length >= 144 )
 		return false;
@@ -264,7 +264,7 @@ static bool SshDataStoredName(const char *name, size_t length)
 	return true;
 }
 
-static bool SshDataReadHost(char *line, unsigned char key[51])
+bool SshData::ReadHost(char *line, unsigned char key[51])
 {
 	char host[144];
 	char text[69];
@@ -272,10 +272,10 @@ static bool SshDataReadHost(char *line, unsigned char key[51])
 		return false;
 
 	size_t host_length = strlen(host);
-	if( !SshDataStoredName(host, host_length) ||
+	if( !StoredName(host, host_length) ||
 		strlen(line) != host_length + sizeof(s_keyType) - 1 + SSHDATA_KEY_BASE64 ||
 		strncmp(line + host_length, s_keyType, sizeof(s_keyType) - 1) != 0 ||
-		!SshDataReadKey(text, key) )
+		!ReadKey(text, key) )
 	{
 		return false;
 	}
@@ -284,17 +284,17 @@ static bool SshDataReadHost(char *line, unsigned char key[51])
 	return true;
 }
 
-static bool SshDataWriteHost(FILE *file, const char *host, const unsigned char key[51])
+bool SshData::WriteHost(FILE *file, const char *host, const unsigned char key[51])
 {
 	char text[69];
-	SshDataWriteBase64(key, text);
+	WriteBase64(key, text);
 	return fprintf(file, "%s ssh-ed25519 %s\r\n", host, text) >= 0;
 }
 
 // 1 = identical key, -1 = changed key, 0 = unknown host.
-static bool SshDataVerify(const char *path, unsigned char seed[64],
+bool SshData::Verify(const char *path, unsigned char seed[64],
 	const char *lookup, const unsigned char *expectedKey, int *match, int *count,
-	unsigned char savedKey[51] = NULL)
+	unsigned char savedKey[51])
 {
 	FILE *file = fopen(path, "rb");
 	if( !file )
@@ -302,18 +302,18 @@ static bool SshDataVerify(const char *path, unsigned char seed[64],
 
 	char line[256];
 	unsigned char key[51];
-	bool valid = SshDataReadLine(file, line, sizeof(line)) == 1 && SshDataReadSeed(line, seed) && SshDataReadLine(file, line, sizeof(line)) == 1 && line[0] == '\0';
+	bool valid = ReadLine(file, line, sizeof(line)) == 1 && ReadSeed(line, seed) && ReadLine(file, line, sizeof(line)) == 1 && line[0] == '\0';
 	int total = 0;
 	if( match )
 		*match = 0;
 
 	while( valid )
 	{
-		int status = SshDataReadLine(file, line, sizeof(line));
+		int status = ReadLine(file, line, sizeof(line));
 		if( status == -1 )
 			break;
 
-		if( status != 1 || total == SSHDATA_MAX_HOSTS || !SshDataReadHost(line, key) )
+		if( status != 1 || total == SSHDATA_MAX_HOSTS || !ReadHost(line, key) )
 		{
 			valid = false;
 			break;
@@ -322,11 +322,13 @@ static bool SshDataVerify(const char *path, unsigned char seed[64],
 		total++;
 		if( lookup && strcmp(line, lookup) == 0 )
 		{
-			if( savedKey && *match == 0 )
-				memcpy(savedKey, key, sizeof(key));
-			if( *match == -1 || memcmp(key, expectedKey, sizeof(key)) != 0 )
+			if( memcmp(key, expectedKey, sizeof(key)) != 0 )
+			{
+				if( savedKey && *match != -1 )
+					memcpy(savedKey, key, sizeof(key));
 				*match = -1;
-			else
+			}
+			else if( *match == 0 )
 				*match = 1;
 		}
 	}
@@ -348,7 +350,7 @@ static bool SshDataVerify(const char *path, unsigned char seed[64],
 	return valid;
 }
 
-static bool SshDataRecover()
+bool SshData::Recover()
 {
 	FILE *file = fopen(s_dataPath, "rb");
 	if( file )
@@ -365,7 +367,7 @@ static bool SshDataRecover()
 		fclose(file);
 
 		unsigned char seed[64];
-		bool valid = SshDataVerify(s_backPath, seed, NULL, NULL, NULL, NULL);
+		bool valid = Verify(s_backPath, seed, NULL, NULL, NULL, NULL);
 		SshCrypt::Zero(seed, sizeof(seed));
 		if( !valid )
 			return false;
@@ -379,7 +381,7 @@ bool SshData::LoadSeed(unsigned char seed[64], bool &present)
 {
 	present = false;
 	SshCrypt::Zero(seed, 64);
-	if( !SshDataRecover() )
+	if( !Recover() )
 		return false;
 
 	FILE *file = fopen(s_dataPath, "rb");
@@ -387,12 +389,12 @@ bool SshData::LoadSeed(unsigned char seed[64], bool &present)
 	{
 		fclose(file);
 		present = true;
-		return SshDataVerify(s_dataPath, seed, NULL, NULL, NULL, NULL);
+		return Verify(s_dataPath, seed, NULL, NULL, NULL, NULL);
 	}
 	return errno == ENOENT;
 }
 
-static bool SshDataCommit(const unsigned char newSeed[64], const char *newHost, const unsigned char *newKey, bool replaceHost)
+bool SshData::Commit(const unsigned char newSeed[64], const char *newHost, const unsigned char *newKey, bool replaceHost)
 {
 	unsigned char old_seed[64];
 	bool had_file = false;
@@ -403,9 +405,9 @@ static bool SshDataCommit(const unsigned char newSeed[64], const char *newHost, 
 	}
 
 	int old_count = 0;
-	bool valid = !had_file || SshDataVerify(s_dataPath, old_seed, NULL, NULL, NULL, &old_count);
+	bool valid = !had_file || Verify(s_dataPath, old_seed, NULL, NULL, NULL, &old_count);
 	SshCrypt::Zero(old_seed, sizeof(old_seed));
-	if( !valid || (replaceHost && !newHost) || (newHost && (!newKey || !SshDataKeyValid(newKey) || (!replaceHost && old_count == SSHDATA_MAX_HOSTS))) )
+	if( !valid || (replaceHost && !newHost) || (newHost && (!newKey || !KeyValid(newKey) || (!replaceHost && old_count == SSHDATA_MAX_HOSTS))) )
 		return false;
 
 	FILE *old = NULL;
@@ -416,7 +418,7 @@ static bool SshDataCommit(const unsigned char newSeed[64], const char *newHost, 
 		if( !old )
 			return false;
 
-		bool header = SshDataReadLine(old, line, sizeof(line)) == 1 && SshDataReadLine(old, line, sizeof(line)) == 1 && line[0] == '\0';
+		bool header = ReadLine(old, line, sizeof(line)) == 1 && ReadLine(old, line, sizeof(line)) == 1 && line[0] == '\0';
 		SshCrypt::Zero(line, sizeof(line));
 		if( !header )
 		{
@@ -435,12 +437,12 @@ static bool SshDataCommit(const unsigned char newSeed[64], const char *newHost, 
 		return false;
 	}
 
-	bool ok = SshDataWriteSeed(out, newSeed);
+	bool ok = WriteSeed(out, newSeed);
 	int removed = 0;
 	if( old )
 	{
 		int status = 0;
-		while( ok && (status = SshDataReadLine(old, line, sizeof(line))) == 1 )
+		while( ok && (status = ReadLine(old, line, sizeof(line))) == 1 )
 		{
 			if( replaceHost && newHost )
 			{
@@ -463,7 +465,7 @@ static bool SshDataCommit(const unsigned char newSeed[64], const char *newHost, 
 
 	SshCrypt::Zero(line, sizeof(line));
 	if( ok && newHost )
-		ok = SshDataWriteHost(out, newHost, newKey);
+		ok = WriteHost(out, newHost, newKey);
 	if( fflush(out) != 0 )
 		ok = false;
 	if( fclose(out) != 0 )
@@ -474,7 +476,7 @@ static bool SshDataCommit(const unsigned char newSeed[64], const char *newHost, 
 		unsigned char verified[64];
 		int match = 0;
 		int count = 0;
-		ok = SshDataVerify(s_tempPath, verified, newHost, newKey, newHost ? &match : NULL, &count) &&
+		ok = Verify(s_tempPath, verified, newHost, newKey, newHost ? &match : NULL, &count) &&
 			SshCrypt::Equal(verified, newSeed, sizeof(verified)) &&
 			count == old_count - removed + (newHost ? 1 : 0) && (!newHost || match == 1);
 		SshCrypt::Zero(verified, sizeof(verified));
@@ -508,20 +510,20 @@ static bool SshDataCommit(const unsigned char newSeed[64], const char *newHost, 
 
 bool SshData::RotateSeed(const unsigned char seed[64])
 {
-	return SshDataCommit(seed, NULL, NULL, false);
+	return Commit(seed, NULL, NULL, false);
 }
 
 bool SshData::KnownHost(const char *host, unsigned int port, const unsigned char *key,
 	size_t keySize, const unsigned char digest[32])
 {
 	char lookup[144];
-	if( keySize != 51 || !SshDataKeyValid(key) || !SshDataHostName(lookup, host, port) )
+	if( keySize != 51 || !KeyValid(key) || !HostName(lookup, host, port) )
 		return false;
 
 	unsigned char seed[64];
 	unsigned char saved_key[51];
 	int match;
-	if( !SshDataVerify(s_dataPath, seed, lookup, key, &match, NULL, saved_key) )
+	if( !Verify(s_dataPath, seed, lookup, key, &match, NULL, saved_key) )
 	{
 		SshCrypt::Zero(seed, sizeof(seed));
 		SshCrypt::Zero(saved_key, sizeof(saved_key));
@@ -557,12 +559,12 @@ bool SshData::KnownHost(const char *host, unsigned int port, const unsigned char
 	}
 
 	int current;
-	if( !SshDataVerify(s_dataPath, seed, lookup, key, &current, NULL) || current != match )
+	if( !Verify(s_dataPath, seed, lookup, key, &current, NULL) || current != match )
 	{
 		SshCrypt::Zero(seed, sizeof(seed));
 		return false;
 	}
-	bool saved = SshDataCommit(seed, lookup, key, match == -1);
+	bool saved = Commit(seed, lookup, key, match == -1);
 	SshCrypt::Zero(seed, sizeof(seed));
 	return saved;
 }

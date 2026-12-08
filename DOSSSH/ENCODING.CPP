@@ -31,8 +31,15 @@ static int s_dosCodePage = 866;
 void InitDosCharset()
 {
 	union REGS r;
+	memset(&r, 0, sizeof(r));
 	r.x.ax = 0x6601;
 	intdos(&r, &r);
+	if( r.x.cflag )
+	{
+		s_dosCodePage = 866;
+		printf("DOS code page unavailable; using CP866\n");
+		return;
+	}
 	switch( r.x.bx )
 	{
 	case 852:
@@ -48,10 +55,16 @@ void InitDosCharset()
 		s_dosCodePage = 437;
 		break;
 
+	case 866:
+		s_dosCodePage = 866;
+		break;
+
 	default:
 		s_dosCodePage = 866;
+		printf("DOS CP%u unsupported; using CP866\n", r.x.bx);
+		return;
 	}
-	printf("DOS CP%d\n", r.x.bx);
+	printf("DOS CP%u\n", r.x.bx);
 }
 
 static const unsigned short s_cp437_to_unicode[0x80] =

@@ -597,6 +597,7 @@ SshPacketReader::SshPacketReader()
 
 void SshPacketReader::Reset()
 {
+	_started = 0;
 	_used = 0;
 	_target = 16;
 	_stage = 0;
@@ -605,13 +606,20 @@ void SshPacketReader::Reset()
 /* The cipher advances only for bytes that belong to this packet. The MAC
  * is verified before the payload is exposed to the SSH session. */
 int SshPacketReader::Poll(SSHPKT_Cipher &cipher,
-	unsigned char *frame, size_t capacity, const unsigned char **payload, size_t &length, unsigned long &sequence)
+	unsigned char *frame, size_t capacity, const unsigned char **payload, size_t &length, unsigned long &sequence,
+	unsigned long timeout)
 {
-	if( frame == NULL || capacity < 16 )
+	if( frame == NULL || capacity < 16 || timeout == 0 || timeout >= 0x80000000ul )
 		return -1;
 
 	for( ;; )
 	{
+		if( !IsIdle() && g_transport.Ticks() - _started >= timeout )
+		{
+			g_sshReason = "SSH incomplete packet timed out";
+			Log('E', "%s seq=%lu", g_sshReason, sequence);
+			return -1;
+		}
 		size_t remaining = _target - _used;
 		if( remaining )
 		{
@@ -619,10 +627,15 @@ int SshPacketReader::Poll(SSHPKT_Cipher &cipher,
 			unsigned char *destination = _stage == 2 ? _mac : frame;
 			int received = g_transport.ReadSome( destination + _used, count);
 			if( received < 0 || received > count )
+			{
+				g_sshReason = "SSH transport read failed or connection closed";
 				return -1;
+			}
 			if( received == 0 )
 				return 0;
 
+			if( IsIdle() )
+				_started = g_transport.Ticks();
 			_used += (size_t)received;
 			if( _used < _target )
 				continue;
@@ -635,6 +648,7 @@ int SshPacketReader::Poll(SSHPKT_Cipher &cipher,
 			if( packet_length < 12 || packet_length > SSHPKT_MAX_PACKET ||
 				((packet_length + 4ul) & 15ul) != 0 || packet_length + 4ul > capacity )
 			{
+				g_sshReason = "Invalid SSH packet length";
 				Log('E', "SSH invalid len=%lu seq=%lu", packet_length, sequence);
 				return -1;
 			}
@@ -659,6 +673,7 @@ int SshPacketReader::Poll(SSHPKT_Cipher &cipher,
 			SshCrypt::Zero(expected, sizeof(expected));
 			if( !authenticated || frame[4] < 4 || (unsigned long)frame[4] + 1ul >= packet_length )
 			{
+				g_sshReason = "SSH packet MAC or padding verification failed";
 				Log('E', "SSH MAC/padding failed seq=%lu", sequence);
 				return -1;
 			}
@@ -721,6 +736,7 @@ bool DosSshWriteAll(const unsigned char *buf, size_t length, unsigned long timeo
 		int sent = g_transport.WriteSome( buf + done, chunk);
 		if( sent < 0 || (size_t)sent > chunk )
 		{
+			g_sshReason = "SSH transport write failed";
 			Log('E', "SSH write rc=%d sent=%lu", sent, (unsigned long)done);
 			return false;
 		}
@@ -730,6 +746,7 @@ bool DosSshWriteAll(const unsigned char *buf, size_t length, unsigned long timeo
 
 		if( g_transport.Ticks() - start >= timeout )
 		{
+			g_sshReason = "SSH transport write timed out";
 			Log('E', "SSH write timeout sent=%lu need=%lu ticks=%lu",
 				(unsigned long)done, (unsigned long)length, g_transport.Ticks() - start);
 			return false;

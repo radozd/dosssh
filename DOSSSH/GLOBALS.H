@@ -46,6 +46,7 @@ bool DosConfirmHost(const char *host, const char *fingerprint);
 bool DosOverrideHost(const char *host, const char *oldFingerprint, const char *newFingerprint);
 bool DosTrustHost(const unsigned char *hostKey, size_t keySize, const unsigned char hash[32]);
 bool DosPassword(const char *username, char *password, size_t capacity);
+void DosChallengeInfo(const unsigned char *text, size_t length);
 bool DosChallenge(const char *username, const char *prompt, bool echo, char *response, size_t capacity);
 
 /* DOS terminal access. Shell input: 0=idle, -1=detach, -2=fatal. */

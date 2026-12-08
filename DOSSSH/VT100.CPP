@@ -260,6 +260,17 @@ void Vt100::QueueReply(const char *reply)
 	_replyLength += size;
 }
 
+void Vt100::QueueCursorPosition(bool dec)
+{
+	int row = _screenState.y + 1;
+	if( _screenState.origin )
+		row -= _screenState.scrollTop;
+
+	char response[24];
+	SprintfTrunc(response, sizeof(response), dec ? "\033[?%d;%dR" : "\033[%d;%dR", row, _screenState.x + 1);
+	QueueReply(response);
+}
+
 size_t Vt100::ReadReply(unsigned char *out, size_t capacity)
 {
 	size_t count = _replyLength;
@@ -294,6 +305,7 @@ void Vt100::AlternateScreen(bool enabled)
 		_cells = buffer;
 		memset(&_screenState, 0, sizeof(_screenState));
 		_screenState.cursorApplication = _normalState.cursorApplication;
+		_screenState.cursorVisible = _normalState.cursorVisible;
 		_screenState.scrollBottom = _rows - 1;
 		_screenState.fg = 7;
 		_screenState.saved.fg = 7;
@@ -416,11 +428,7 @@ void Vt100::Csi(char finalByte)
 			return;
 		}
 		if( finalByte == 'n' && _params[0] == 6u )
-		{
-			char response[24];
-			SprintfTrunc(response, sizeof(response), "\033[?%d;%dR", _screenState.y + 1, _screenState.x + 1);
-			QueueReply(response);
-		}
+			QueueCursorPosition(true);
 		if( finalByte == 'h' || finalByte == 'l' )
 		{
 			bool enabled = (finalByte == 'h');
@@ -449,16 +457,20 @@ void Vt100::Csi(char finalByte)
 				if( _params[i] == 25 )
 					_screenState.cursorVisible = enabled;
 				if( _params[i] == 7 )
+				{
 					_screenState.wrap = enabled;
+					if( !enabled )
+						_screenState.pendingWrap = false;
+				}
 				if( _params[i] == 6 )
 				{
 					_screenState.origin = enabled;
 					_screenState.x = 0;
 					_screenState.y = _screenState.origin ? _screenState.scrollTop : 0;
+					_screenState.pendingWrap = false;
 				}
 			}
 		}
-		_screenState.pendingWrap = false;
 		return;
 	}
 
@@ -467,17 +479,13 @@ void Vt100::Csi(char finalByte)
 	{
 	case 'c': // Primary device attributes, VT100 with AVO.
 		QueueReply("\033[?1;2c");
-		break;
+		return;
 	case 'n': // Device status and cursor position queries.
 		if( _params[0] == 5u )
 			QueueReply("\033[0n");
 		if( _params[0] == 6u )
-		{
-			char response[24];
-			SprintfTrunc(response, sizeof(response), "\033[%d;%dR", _screenState.y + 1, _screenState.x + 1);
-			QueueReply(response);
-		}
-		break;
+			QueueCursorPosition(false);
+		return;
 	case 'A':
 	{
 		int top = _screenState.origin ? _screenState.scrollTop : 0;
@@ -617,13 +625,15 @@ void Vt100::Csi(char finalByte)
 	}
 	case 's':
 		SaveCursor();
-		break;
+		return;
 	case 'u':
 		RestoreCursor();
 		break;
 	case 'm':
 		Sgr();
-		break;
+		return;
+	default:
+		return;
 	}
 	_screenState.pendingWrap = false;
 }
@@ -788,7 +798,7 @@ void Vt100::Feed(const unsigned char *bytes, size_t size)
 	}
 }
 
-static size_t CopyKeySequence(const char *sequence, unsigned char *out, size_t capacity)
+size_t Vt100::CopyKeySequence(const char *sequence, unsigned char *out, size_t capacity)
 {
 	size_t length = strlen(sequence);
 	if( length > capacity )
@@ -839,14 +849,14 @@ size_t Vt100::MouseToVt(const DosMouseEvent &event, unsigned int modifiers, unsi
 	return 6;
 }
 
-static unsigned int KeyModifierParameter(unsigned int modifiers)
+unsigned int Vt100::KeyModifierParameter(unsigned int modifiers)
 {
 	return 1u + ((modifiers & VT_KEY_SHIFT) ? 1u : 0u) +
 		((modifiers & VT_KEY_ALT) ? 2u : 0u) +
 		((modifiers & VT_KEY_CTRL) ? 4u : 0u);
 }
 
-static int FunctionKeyNumber(int scan, unsigned int &modifiers)
+int Vt100::FunctionKeyNumber(int scan, unsigned int &modifiers)
 {
 	// F1-F10: unmodified, Shift, Ctrl and Alt use consecutive blocks.
 	if( scan >= 0x3B && scan <= 0x44 )
@@ -881,7 +891,7 @@ static int FunctionKeyNumber(int scan, unsigned int &modifiers)
 	return 0;
 }
 
-static size_t FunctionKeySequence(int functionKey, unsigned int modifiers, unsigned char *out, size_t capacity)
+size_t Vt100::FunctionKeySequence(int functionKey, unsigned int modifiers, unsigned char *out, size_t capacity)
 {
 	static const unsigned char tilde[12] = { 0, 0, 0, 0, 15, 17, 18, 19, 20, 21, 23, 24 };
 	unsigned int parameter = KeyModifierParameter(modifiers);
@@ -902,7 +912,7 @@ static size_t FunctionKeySequence(int functionKey, unsigned int modifiers, unsig
 	return CopyKeySequence(sequence, out, capacity);
 }
 
-static bool NavigationKey(int scan, char &cursor, int &tilde, unsigned int &modifiers)
+bool Vt100::NavigationKey(int scan, char &cursor, int &tilde, unsigned int &modifiers)
 {
 	cursor = 0;
 	tilde = 0;
@@ -944,7 +954,7 @@ static bool NavigationKey(int scan, char &cursor, int &tilde, unsigned int &modi
 	return cursor != 0 || tilde != 0;
 }
 
-static size_t NavigationKeySequence(char cursor, int tilde, unsigned int modifiers, bool applicationCursor, unsigned char *out, size_t capacity)
+size_t Vt100::NavigationKeySequence(char cursor, int tilde, unsigned int modifiers, bool applicationCursor, unsigned char *out, size_t capacity)
 {
 	unsigned int parameter = KeyModifierParameter(modifiers);
 	char sequence[24];
@@ -963,7 +973,7 @@ static size_t NavigationKeySequence(char cursor, int tilde, unsigned int modifie
 	return CopyKeySequence(sequence, out, capacity);
 }
 
-static char AltScanAscii(int scan)
+char Vt100::AltScanAscii(int scan)
 {
 	// Alt+key codes identify US-PC physical key positions, not a DOS layout.
 	if( scan >= 0x10 && scan <= 0x19 )

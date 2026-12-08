@@ -153,14 +153,17 @@ public:
 
 	bool IsIdle() const { return _stage == 0 && _used == 0; }
 
-	/* -1 = invalid packet or I/O error, 0 = incomplete, 1 = verified frame. */
+	/* -1 = invalid packet or I/O error, 0 = incomplete, 1 = verified frame.
+	 * Timeout starts when the first byte arrives, not while idle. */
 	int Poll(SSHPKT_Cipher &cipher, unsigned char *frame,
-		size_t capacity, const unsigned char **payload, size_t &length, unsigned long &sequence);
+		size_t capacity, const unsigned char **payload, size_t &length, unsigned long &sequence,
+		unsigned long timeoutTicks);
 
 	/* Start a new stream. Never continue with the same cipher after a MAC error. */
 	void Reset();
 
 private:
+	unsigned long _started;
 	size_t _used;
 	size_t _target;
 	unsigned char _stage;

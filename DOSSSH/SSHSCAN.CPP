@@ -108,8 +108,6 @@ public:
 	{
 		_serverIdent = serverIdent;
 		_timeout = timeout;
-		_sequenceOut = 0;
-		_sequenceIn = 0;
 		_success = false;
 	}
 
@@ -118,9 +116,7 @@ public:
 		SshCrypt::Zero(&_keys, sizeof(_keys));
 		SshCrypt::Zero(_ephemeral, sizeof(_ephemeral));
 		SshCrypt::Zero(_shared, sizeof(_shared));
-		SshCrypt::Zero(_cookie, sizeof(_cookie));
 		SshCrypt::Zero(_digest, sizeof(_digest));
-		SshCrypt::Zero(_hostDigest, sizeof(_hostDigest));
 		SshCrypt::Zero(_publicKey, sizeof(_publicKey));
 		if( !_success )
 			_session.Clear();
@@ -132,8 +128,6 @@ public:
 		if( !SendKexinit() || !ReceiveKexinit() || !ExchangeEcdh() || !AuthenticateHost() || !InstallKeys() || !RequestService() )
 			return false;
 
-		_session.inSequence = _sequenceIn;
-		_session.outSequence = _sequenceOut;
 		_session.inEpochPackets = 1;
 		_session.outEpochPackets = 1;
 		_session.inEpochBytes = sizeof(s_service);
@@ -153,18 +147,12 @@ private:
 	size_t _length;
 	size_t _clientKexLength;
 	size_t _serverKexLength;
-	unsigned long _sequenceOut;
-	unsigned long _sequenceIn;
 	SshEcdhReply _reply;
-	SshExchange _exchange;
 	SSHPKT_Keys _keys;
-	unsigned char _cookie[16];
 	unsigned char _ephemeral[32];
 	unsigned char _publicKey[32];
 	unsigned char _shared[32];
 	unsigned char _digest[32];
-	unsigned char _hostDigest[32];
-	unsigned char _ecdhInit[37];
 	bool _success;
 
 	static const unsigned char s_service[17];
@@ -178,40 +166,41 @@ private:
 		unsigned char noise[32];
 		bool generated = _rng.Generate(noise, padding);
 		size_t frame_length = generated ? SshPktEncodePlain(payload, length, noise, padding, s_sshFrame, sizeof(s_sshFrame)) : 0;
-		bool success = frame_length != 0 && SshPktWritePlain(s_sshFrame, frame_length, _timeout, &_sequenceOut);
+		bool success = frame_length != 0 && SshPktWritePlain(s_sshFrame, frame_length, _timeout, &_session.outSequence);
 		SshCrypt::Zero(noise, sizeof(noise));
 		if( success )
-			DebugPacket("send plain", payload[0], length, _sequenceOut - 1ul);
+			DebugPacket("send plain", payload[0], length, _session.outSequence - 1ul);
 		return success;
 	}
 
 	bool ReceivePlain()
 	{
-		_payload = SshPktReadPlain(s_sshFrame, sizeof(s_sshFrame), _length, _timeout, &_sequenceIn);
+		_payload = SshPktReadPlain(s_sshFrame, sizeof(s_sshFrame), _length, _timeout, &_session.inSequence);
 		if( _payload == NULL )
 			return false;
 
-		DebugPacket("recv plain", _payload[0], _length, _sequenceIn - 1ul);
+		DebugPacket("recv plain", _payload[0], _length, _session.inSequence - 1ul);
 		return true;
 	}
 
 	bool ReceiveSecure()
 	{
-		_payload = SshPktReadSecure(_session.decrypt, s_sshFrame, sizeof(s_sshFrame), _length, _timeout, _sequenceIn);
+		_payload = SshPktReadSecure(_session.decrypt, s_sshFrame, sizeof(s_sshFrame), _length, _timeout, _session.inSequence);
 		if( _payload == NULL )
 			return false;
 
-		DebugPacket("recv encrypted", _payload[0], _length, _sequenceIn - 1ul);
+		DebugPacket("recv encrypted", _payload[0], _length, _session.inSequence - 1ul);
 		return true;
 	}
 
 	bool SendKexinit()
 	{
-		if( !_rng.Generate(_cookie, sizeof(_cookie)) )
+		unsigned char cookie[16];
+		if( !_rng.Generate(cookie, sizeof(cookie)) )
 			return false;
-		_clientKexLength = SshPktMakeKexinit(_cookie, s_clientKex, sizeof(s_clientKex));
+		_clientKexLength = SshPktMakeKexinit(cookie, s_clientKex, sizeof(s_clientKex));
 
-		DebugHex("initial.kex_cookie", _cookie, sizeof(_cookie));
+		DebugHex("initial.kex_cookie", cookie, sizeof(cookie));
 		g_sshReason = "Cannot send client SSH_MSG_KEXINIT";
 		return _clientKexLength != 0 && SendPlain(s_clientKex, _clientKexLength);
 	}
@@ -255,14 +244,16 @@ private:
 	{
 		{
 			LongOp key_op("X25519 key");
-			_rng.Generate(_ephemeral, sizeof(_ephemeral));
+			if( !_rng.Generate(_ephemeral, sizeof(_ephemeral)) )
+				return false;
 			SshCurve::ScalarMult(_publicKey, _ephemeral, basepoint);
 		}
-		size_t kex_size = SshPktMakeEcdhInit(_publicKey, _ecdhInit, sizeof(_ecdhInit));
+		unsigned char ecdh_init[37];
+		size_t kex_size = SshPktMakeEcdhInit(_publicKey, ecdh_init, sizeof(ecdh_init));
 		DebugHex("initial.x25519.private", _ephemeral, sizeof(_ephemeral));
 		DebugHex("initial.x25519.public", _publicKey, sizeof(_publicKey));
 		g_sshReason = "Could not send SSH_MSG_KEX_ECDH_INIT";
-		if( kex_size == 0 || !SendPlain(_ecdhInit, kex_size) )
+		if( kex_size == 0 || !SendPlain(ecdh_init, kex_size) )
 			return false;
 
 		g_sshReason = "Invalid SSH_MSG_KEX_ECDH_REPLY";
@@ -297,19 +288,21 @@ private:
 			SshCurve::ScalarMult(_shared, _ephemeral, _reply.ServerPublic());
 		}
 		SshCrypt::Zero(_ephemeral, sizeof(_ephemeral));
-		_exchange.SetIdentifiers((const unsigned char *)SSHSCAN_CLIENT_ID, sizeof(SSHSCAN_CLIENT_ID) - 3, (const unsigned char *)_serverIdent, strlen(_serverIdent));
-		_exchange.SetKexinit(s_clientKex, _clientKexLength, s_serverKex, _serverKexLength);
-		_exchange.SetEcdh(_reply, _publicKey, _shared);
+		SshExchange exchange;
+		exchange.SetIdentifiers((const unsigned char *)SSHSCAN_CLIENT_ID, sizeof(SSHSCAN_CLIENT_ID) - 3, (const unsigned char *)_serverIdent, strlen(_serverIdent));
+		exchange.SetKexinit(s_clientKex, _clientKexLength, s_serverKex, _serverKexLength);
+		exchange.SetEcdh(_reply, _publicKey, _shared);
 
 		DebugHex("initial.x25519.shared_secret", _shared, sizeof(_shared));
 		g_sshReason = "Exchange hash / X25519 shared secret invalid";
-		if( !_exchange.Hash(_digest) )
+		if( !exchange.Hash(_digest) )
 			return false;
 
 		DebugHex("initial.exchange_hash", _digest, sizeof(_digest));
 
-		Sha256State::Simple(_reply.HostKey(), _reply.HostKeyLength(), _hostDigest);
-		DebugHex("initial.hostkey_sha256", _hostDigest, sizeof(_hostDigest));
+		unsigned char host_digest[32];
+		Sha256State::Simple(_reply.HostKey(), _reply.HostKeyLength(), host_digest);
+		DebugHex("initial.hostkey_sha256", host_digest, sizeof(host_digest));
 		g_sshReason = "Server Ed25519 signature verification failed";
 		{
 			LongOp verify_op("Ed25519 verify");
@@ -318,7 +311,7 @@ private:
 		}
 
 		g_sshReason = "Server host key rejected or DOSSSH.DAT cannot be saved";
-		if( !DosTrustHost(_reply.HostKey(), _reply.HostKeyLength(), _hostDigest) )
+		if( !DosTrustHost(_reply.HostKey(), _reply.HostKeyLength(), host_digest) )
 			return false;
 
 		// Rekey must retain the first H and the authenticated host key.
@@ -334,7 +327,8 @@ private:
 	{
 		static const unsigned char newkeys[] = {21};
 
-		SshPktDeriveKeys(_shared, _digest, _keys);
+		if( !SshPktDeriveKeys(_shared, _digest, _keys) )
+			return false;
 		SshScanDebugKeys("initial", _keys);
 
 		SshCrypt::Zero(_shared, sizeof(_shared));
@@ -353,10 +347,10 @@ private:
 	bool RequestService()
 	{
 		g_sshReason = "Encrypted SSH userauth service request failed";
-		if( !SshPktWriteSecure(_session.encrypt, _rng, s_sshFrame, sizeof(s_sshFrame), s_service, sizeof(s_service), _timeout, _sequenceOut) )
+		if( !SshPktWriteSecure(_session.encrypt, _rng, s_sshFrame, sizeof(s_sshFrame), s_service, sizeof(s_service), _timeout, _session.outSequence) )
 			return false;
 
-		DebugPacket("send encrypted", s_service[0], sizeof(s_service), _sequenceOut - 1ul);
+		DebugPacket("send encrypted", s_service[0], sizeof(s_service), _session.outSequence - 1ul);
 
 		g_sshReason = "Invalid SSH MAC, ciphertext, or service reply";
 		for( int i = 0; i < 8; i++ )
@@ -380,7 +374,7 @@ bool SshScanExchangeTofu(const char *serverIdent, SSHCRYPT_RNG &rng, SSHSCAN_Ses
 {
 	g_sshReason = "KEX failed";
 	session.Clear();
-	if( !serverIdent || !rng.initialized || !timeout || timeout >= 0x80000000ul )
+	if( !serverIdent || !rng.IsInitialized() || !timeout || timeout >= 0x80000000ul )
 		return false;
 
 	SshInitialExchange exchange(serverIdent, rng, session, timeout);
@@ -638,7 +632,7 @@ SshAuthenticator::~SshAuthenticator()
 
 bool SshAuthenticator::Login()
 {
-	if( !_rng.initialized || !_username || !_timeout || _timeout >= 0x80000000ul )
+	if( !_rng.IsInitialized() || !_username || !_timeout || _timeout >= 0x80000000ul )
 	{
 		g_sshReason = "Invalid SSH authentication parameters";
 		return false;
@@ -703,7 +697,8 @@ bool SshAuthenticator::Login()
 
 		if( _partial )
 		{
-			password_attempts = 3;
+			// The server lists the methods available for the next factor.
+			password_attempts = 0;
 			interactive_attempts = 0;
 		}
 	}
@@ -845,20 +840,18 @@ int SshAuthenticator::SendInteractive()
 bool SshAuthenticator::AnswerChallenge(const unsigned char *packet, size_t length)
 {
 	SshScanReader reader(packet, length, 1);
+	size_t name_size;
+	const unsigned char *name = reader.String(name_size);
+	size_t instruction_size;
+	const unsigned char *instruction = reader.String(instruction_size);
 	size_t size;
-	const unsigned char *field;
-
-	/* Name, instruction and language are SSH strings, not C strings. */
-	for( int i = 0; i < 3; i++ )
-	{
-		field = reader.String(size);
-		if( field == NULL )
-			return false;
-	}
-
+	const unsigned char *language = reader.String(size);
 	unsigned long prompts;
-	if( !reader.U32(prompts) || prompts > 4u )
+	if( name == NULL || instruction == NULL || language == NULL || !reader.U32(prompts) || prompts > 4u )
 		return false;
+
+	DosChallengeInfo(name, name_size);
+	DosChallengeInfo(instruction, instruction_size);
 
 	SshScanWriter writer;
 	writer.Begin(61); /* SSH_MSG_USERAUTH_INFO_RESPONSE */
@@ -866,7 +859,7 @@ bool SshAuthenticator::AnswerChallenge(const unsigned char *packet, size_t lengt
 
 	for( unsigned long i = 0; i < prompts; i++ )
 	{
-		field = reader.String(size);
+		const unsigned char *field = reader.String(size);
 		if( field == NULL || size > 160u )
 			return false;
 		int echo = reader.Flag();
@@ -1225,7 +1218,6 @@ public:
 		SshCrypt::Zero(&_keys, sizeof(_keys));
 		SshCrypt::Zero(_ephemeral, sizeof(_ephemeral));
 		SshCrypt::Zero(_shared, sizeof(_shared));
-		SshCrypt::Zero(_cookie, sizeof(_cookie));
 		SshCrypt::Zero(_digest, sizeof(_digest));
 		SshCrypt::Zero(_publicKey, sizeof(_publicKey));
 	}
@@ -1252,15 +1244,12 @@ private:
 	size_t _length;
 	size_t _serverSize;
 	size_t _clientSize;
-	size_t _ecdhSize;
 	SshEcdhReply _reply;
 	SSHPKT_Keys _keys;
-	unsigned char _cookie[16];
 	unsigned char _ephemeral[32];
 	unsigned char _publicKey[32];
 	unsigned char _shared[32];
 	unsigned char _digest[32];
-	unsigned char _ecdhInit[37];
 
 	bool Send(const unsigned char *data, size_t size)
 	{
@@ -1339,10 +1328,11 @@ private:
 			_serverSize = serverKexSize;
 		}
 
-		if( !_rng.Generate(_cookie, sizeof(_cookie)) )
+		unsigned char cookie[16];
+		if( !_rng.Generate(cookie, sizeof(cookie)) )
 			return false;
-		_clientSize = SshPktMakeKexinit(_cookie, s_clientKex, sizeof(s_clientKex));
-		DebugHex("rekey.kex_cookie", _cookie, sizeof(_cookie));
+		_clientSize = SshPktMakeKexinit(cookie, s_clientKex, sizeof(s_clientKex));
+		DebugHex("rekey.kex_cookie", cookie, sizeof(cookie));
 
 		g_sshReason = "Could not send rekey SSH_MSG_KEXINIT";
 		if( _clientSize == 0 || !Send(s_clientKex, _clientSize) )
@@ -1394,7 +1384,8 @@ private:
 
 	bool ExchangeEcdh()
 	{
-		_rng.Generate(_ephemeral, sizeof(_ephemeral));
+		if( !_rng.Generate(_ephemeral, sizeof(_ephemeral)) )
+			return false;
 		DebugHex("rekey.x25519.private", _ephemeral, sizeof(_ephemeral));
 
 		{
@@ -1402,10 +1393,11 @@ private:
 			SshCurve::ScalarMult(_publicKey, _ephemeral, basepoint);
 		}
 		DebugHex("rekey.x25519.public", _publicKey, sizeof(_publicKey));
-		_ecdhSize = SshPktMakeEcdhInit(_publicKey, _ecdhInit, sizeof(_ecdhInit));
+		unsigned char ecdh_init[37];
+		size_t ecdh_size = SshPktMakeEcdhInit(_publicKey, ecdh_init, sizeof(ecdh_init));
 
 		g_sshReason = "Could not send SSH_MSG_KEX_ECDH_INIT during rekey";
-		if( _ecdhSize == 0 || !Send(_ecdhInit, _ecdhSize) )
+		if( ecdh_size == 0 || !Send(ecdh_init, ecdh_size) )
 			return false;
 
 		g_sshReason = "Missing or invalid SSH_MSG_KEX_ECDH_REPLY during rekey";
@@ -1465,7 +1457,8 @@ private:
 	{
 		static const unsigned char newkeys[1] = {21};
 
-		SshPktDeriveRekey(_shared, _digest, _session.sessionId, _keys);
+		if( !SshPktDeriveRekey(_shared, _digest, _session.sessionId, _keys) )
+			return false;
 		SshScanDebugKeys("rekey", _keys);
 
 		/* NEWKEYS leaves using the OLD outbound cipher.  Switch immediately
@@ -1596,7 +1589,7 @@ bool SshScanShell(SSHSCAN_Session &session, SSHCRYPT_RNG &rng,
 	int cols, int rows, const char *terminalType, unsigned long timeout)
 {
 	g_sshReason = "SSH channel setup failed";
-	if( !session.authenticated || !rng.initialized )
+	if( !session.authenticated || !rng.IsInitialized() )
 		return false;
 
 	unsigned char keys[256];
@@ -1679,10 +1672,10 @@ bool SshScanShell(SSHSCAN_Session &session, SSHCRYPT_RNG &rng,
 			g_sshReason = "SSH interactive channel or transport failure";
 		}
 
-		int polled = reader.Poll(session.decrypt, s_sshFrame, sizeof(s_sshFrame), &packet, length, session.inSequence);
+		int polled = reader.Poll(session.decrypt, s_sshFrame, sizeof(s_sshFrame), &packet, length, session.inSequence, timeout);
 		if( polled < 0 )
 		{
-			Log('E', "SSH packet/MAC invalid; disconnected");
+			Log('E', "SSH packet read failed; disconnected");
 			return false;
 		}
 		if( polled > 0 )
@@ -1702,6 +1695,7 @@ bool SshScanShell(SSHSCAN_Session &session, SSHCRYPT_RNG &rng,
 				continue;
 			}
 
+			g_sshReason = "Invalid SSH channel message";
 			int status = SshScanHandleChannel(session, rng, channel, packet, length, timeout);
 			if( status < 0 )
 				return false;
@@ -1710,6 +1704,7 @@ bool SshScanShell(SSHSCAN_Session &session, SSHCRYPT_RNG &rng,
 				g_sshReason = "SSH shell channel closed";
 				return true;
 			}
+			g_sshReason = "SSH interactive channel or transport failure";
 		}
 
 		/* Poll local escape on EVERY iteration, even when the remote SSH

@@ -42,33 +42,39 @@ public:
 	static bool Equal(const unsigned char *a, const unsigned char *b, size_t count);
 };
 
-struct SSHCRYPT_AES
+class SSHCRYPT_AES
 {
-	unsigned char round[176];
-	unsigned char counter[16];
-	unsigned char block[16];
-	size_t used;
-
+public:
 	void Init(const unsigned char key[16], const unsigned char iv[16]);
 	void Xor(unsigned char *bytes, size_t length);
+
+private:
 	void EncryptBlock(unsigned char bytes[16]) const;
+	static void Expand(unsigned char round[176], const unsigned char key[16]);
+
+	unsigned char _round[176];
+	unsigned char _counter[16];
+	unsigned char _block[16];
+	size_t _used;
 };
 
-struct SSHCRYPT_RNG
+class SSHCRYPT_RNG
 {
-	unsigned char key[32];
-	unsigned char value[32];
-	unsigned char padding[512];
-	size_t paddingUsed;
-	bool initialized;
-
+public:
 	void Init(const unsigned char seed[64]);
 	bool Generate(unsigned char *p, size_t len);
 	void GeneratePadding(unsigned char *p, size_t len);
 	void Clear();
+	bool IsInitialized() const { return _initialized; }
 
 private:
 	void Update(const unsigned char *seed, size_t length);
+
+	unsigned char _key[32];
+	unsigned char _value[32];
+	unsigned char _padding[512];
+	size_t _paddingUsed;
+	bool _initialized;
 };
 
 #endif

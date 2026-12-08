@@ -219,7 +219,7 @@ static unsigned char ProgramDrive(const char *programPath)
 	return r.h.al < 26u ? r.h.al : 2u;
 }
 
-static void AddDosVolumeSerial(SshEntropy &collector, unsigned char drive)
+void SshEntropy::AddDosVolumeSerial(unsigned char drive)
 {
 	/* DOS 4+ AX=6900h: disk information starts with two reserved bytes,
 	   followed by a four-byte FAT volume serial number. Ignore failures. */
@@ -237,10 +237,10 @@ static void AddDosVolumeSerial(SshEntropy &collector, unsigned char drive)
 	intdosx(&regs, &regs, &segregs);
 
 	if( !regs.x.cflag )
-		collector.AddState(disk_info, sizeof(disk_info));
+		AddState(disk_info, sizeof(disk_info));
 }
 
-static unsigned int CollectDisk(SshEntropy &collector, unsigned char drive, int maxSamples)
+unsigned int SshEntropy::CollectDisk(unsigned char drive, int maxSamples)
 {
 	/* INT 25h is not necessarily implemented for SUBST, network drives,
 	   or DOSBox directory mounts. Never attempt INT 26h (write). */
@@ -273,8 +273,8 @@ static unsigned int CollectDisk(SshEntropy &collector, unsigned char drive, int 
 	unsigned long serial = 0;
 	if( s_sector[38] == 0x28 || s_sector[38] == 0x29 )
 		serial = Load32(s_sector + 39);
-	collector.AddVolume(drive, serial, total_sectors);
-	AddDosVolumeSerial(collector, drive);
+	AddVolume(drive, serial, total_sectors);
+	AddDosVolumeSerial(drive);
 
 	/* Avoid boot sectors, FAT, directory tables, and early DOS system
 	   files. Sector contents are supplementary; seeks supply timing data. */
@@ -290,8 +290,8 @@ static unsigned int CollectDisk(SshEntropy &collector, unsigned char drive, int 
 	{
 		/* Deliberately change seek position across the volume. Each next
 		   position is affected by the previous read's measured duration. */
-		selector = SshEntropy::NextSelector(selector, previous_duration, PitStamp(), previous_sector);
-		unsigned long sector_number = SshEntropy::PickSector(first_sector, sector_count, selector);
+		selector = NextSelector(selector, previous_duration, PitStamp(), previous_sector);
+		unsigned long sector_number = PickSector(first_sector, sector_count, selector);
 
 		unsigned long before_tick = PitStamp();
 		bool read_ok = ReadSector(drive, sector_number);
@@ -301,7 +301,7 @@ static unsigned int CollectDisk(SshEntropy &collector, unsigned char drive, int 
 
 		if( read_ok )
 		{
-			collector.AddSector(s_sector, sector_number, before_tick, after_tick);
+			AddSector(s_sector, sector_number, before_tick, after_tick);
 			consecutive_failures = 0;
 		}
 		else if( ++consecutive_failures >= 6 )
@@ -309,12 +309,12 @@ static unsigned int CollectDisk(SshEntropy &collector, unsigned char drive, int 
 	}
 
 	SshCrypt::Zero(s_sector, sizeof(s_sector));
-	return collector.SampleCount();
+	return SampleCount();
 }
 
 /* BIOS, ROM and video memory are supplementary inputs. Their contents
    may be identical across cloned systems and receive no entropy credit. */
-static void CollectMachineState(SshEntropy &collector)
+void SshEntropy::CollectMachineState()
 {
 	unsigned char bytes[128];
 	const unsigned char far *bios_data = (const unsigned char far *)MK_FP(0x0040, 0x0000);
@@ -323,7 +323,7 @@ static void CollectMachineState(SshEntropy &collector)
 	const unsigned char far *screen = (const unsigned char far *)MK_FP(mode == 7 ? 0xB000 : 0xB800, 0);
 	
 	static const unsigned char tag[] = "DOS/BIOS/VIDEO passive state v1";
-	collector.AddState(tag, sizeof(tag) - 1u);
+	AddState(tag, sizeof(tag) - 1u);
 
 	for( int region = 0; region < 3; region++ )
 	{
@@ -333,7 +333,7 @@ static void CollectMachineState(SshEntropy &collector)
 		{
 			for( int i = 0; i < (int)sizeof(bytes); i++ )
 				bytes[i] = source[offset + i];
-			collector.AddState(bytes, sizeof(bytes));
+			AddState(bytes, sizeof(bytes));
 		}
 	}
 
@@ -342,12 +342,12 @@ static void CollectMachineState(SshEntropy &collector)
 	Store32(clocks + 4, (unsigned long)clock());
 	Store32(clocks + 8, (unsigned long)time(NULL));
 	Store32(clocks + 12, PitStamp());
-	collector.AddState(clocks, sizeof(clocks));
+	AddState(clocks, sizeof(clocks));
 	SshCrypt::Zero(bytes, sizeof(bytes));
 	SshCrypt::Zero(clocks, sizeof(clocks));
 }
 
-static bool CollectInput(SshEntropy &collector)
+bool SshEntropy::CollectInput()
 {
 	bool have_mouse = DosMouseInit();
 
@@ -386,7 +386,7 @@ static bool CollectInput(SshEntropy &collector)
 			Store32(event, now);
 			Store32(event + 4, now - last_key);
 			Store16(event + 8, key);
-			collector.AddState(event, sizeof(event));
+			AddState(event, sizeof(event));
 
 			// Ignore auto-repeat
 			if( key != previous_key )
@@ -408,7 +408,7 @@ static bool CollectInput(SshEntropy &collector)
 				Store16(event + 4, dx);
 				Store16(event + 6, dy);
 				Store32(event + 8, now - last_motion);
-				collector.AddState(event, sizeof(event));
+				AddState(event, sizeof(event));
 				last_motion = now;
 
 				unsigned int x = dx < 0 ? (unsigned int)(-(long)dx) : (unsigned int)dx;
@@ -469,18 +469,19 @@ bool SshEntropy::Initialize(SSHCRYPT_RNG &rng, const char *programPath)
 	if( have_seed )
 		collector.AddState(seed, sizeof(seed));
 
-	CollectMachineState(collector);
-	CollectDisk(collector, SshData::Drive(), have_seed ? 4 : 24);
+	collector.CollectMachineState();
+	collector.CollectDisk(SshData::Drive(), have_seed ? 4 : 24);
 	if( !have_seed )
 	{
 		/* Cloned disk images and passive machine state can be reproduced.
 		 * Collect live mouse and keyboard input before first use. */
-		if( !CollectInput(collector) )
+		if( !collector.CollectInput() )
 			goto done;
 	}
 	collector.Final(seed);
 	rng.Init(seed);
-	rng.Generate(seed, sizeof(seed));
+	if( !rng.Generate(seed, sizeof(seed)) )
+		goto done;
 	if( !SshData::RotateSeed(seed) )
 	{
 		printf("DOSSSH.DAT update failed; refusing SSH connection.\n");

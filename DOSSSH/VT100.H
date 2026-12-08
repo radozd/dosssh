@@ -122,10 +122,19 @@ private:
 	void Sgr();
 	void AlternateScreen(bool enabled);
 	void QueueReply(const char *reply);
+	void QueueCursorPosition(bool dec);
 	void SaveCursor();
 	void RestoreCursor();
 	int Param(int idx, int fallback) const;
 	int ParamCount() const { return _paramIndex + 1; }
 	static unsigned char GraphicsChar(unsigned char ch);
+	static size_t CopyKeySequence(const char *sequence, unsigned char *out, size_t capacity);
+	static unsigned int KeyModifierParameter(unsigned int modifiers);
+	static size_t FunctionKeySequence(int functionKey, unsigned int modifiers, unsigned char *out, size_t capacity);
+	static int FunctionKeyNumber(int scan, unsigned int &modifiers);
+	static bool NavigationKey(int scan, char &cursor, int &tilde, unsigned int &modifiers);
+	static size_t NavigationKeySequence(char cursor, int tilde, unsigned int modifiers,
+		bool applicationCursor, unsigned char *out, size_t capacity);
+	static char AltScanAscii(int scan);
 };
 #endif

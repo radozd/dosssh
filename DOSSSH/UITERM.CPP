@@ -148,6 +148,26 @@ bool DosPassword(const char *username, char *password, size_t capacity)
 	return DosReadCredential(username, NULL, false, false, password, capacity);
 }
 
+void DosChallengeInfo(const unsigned char *text, size_t length)
+{
+	if( !length )
+		return;
+
+	for( size_t i = 0; i < length; i++ )
+	{
+		unsigned char ch = text[i];
+		if( ch == '\n' || (ch >= 32 && ch < 127) )
+			putchar(ch);
+		else if( ch == '\t' )
+			putchar(' ');
+		else if( ch != '\r' )
+			putchar('?');
+	}
+	if( text[length - 1] != '\n' )
+		putchar('\n');
+	fflush(stdout);
+}
+
 bool DosChallenge(const char *username, const char *prompt, bool echo, char *response, size_t capacity)
 {
 	return DosReadCredential(username, prompt, echo, true, response, capacity);
@@ -292,7 +312,73 @@ public:
 
 	int Input(unsigned char *buffer, size_t capacity)
 	{
-		return ReadInput(buffer, capacity);
+		DrawIfDue();
+		if( !g_terminal.Ok() )
+			return -2;
+
+		int poll = _keys.Poll();
+		if( poll == -1 )
+			return -1;
+		if( poll == 1 && !_overflowNotified )
+		{
+			printf("\a");
+			fflush(stdout);
+			_overflowNotified = true;
+		}
+
+		if( capacity == 0 )
+			return 0; // command-only probe; never dereference buffer
+
+		// Finish the escape sequence already sent in part before a new reply.
+		if( _mouseReportLength )
+			return FlushMouse(buffer, capacity);
+		size_t count = g_terminal.ReadReply(buffer, capacity);
+		if( count )
+			return (int)count;
+
+		if( g_transport.TakeCtrlc() )
+		{
+			buffer[0] = 3;
+			return 1;
+		}
+		BiosKeyBuffer::Key key;
+		if( !_keys.Peek(key) )
+			return ReadMouse(buffer, capacity);
+
+		int ascii = KeyAscii(key.code);
+		unsigned char encoded[12];
+		size_t size = 0;
+		bool translated = false;
+
+		// Encode BEFORE removing the key: tiny SSH channel windows can
+		// accommodate fewer bytes than an xterm escape sequence.
+		if( ascii == 0 || ascii == 0xE0 )
+		{
+			size = g_terminal.KeyToVt(key.code, key.modifiers, encoded, sizeof(encoded));
+			// E0 is also a printable OEM byte (Alt+Numpad) if the BIOS
+			// supplies no scan code. Only discard unknown extended scans.
+			if( ascii == 0 || size > 1u || (ascii == 0xE0 && size == 0 && (key.code & 0xFF00u) != 0) )
+				translated = true;
+		}
+		if( !translated )
+		{
+			if( ascii >= 128 )
+				size = DosOemToUtf8((unsigned char)ascii, encoded);
+			else
+				size = g_terminal.KeyToVt(key.code, key.modifiers, encoded, sizeof(encoded));
+		}
+		if( size > capacity )
+			return 0; // Wait for SSH WINDOW_ADJUST; keep this key.
+
+		_keys.Pop();
+		if( _keys.Empty() )
+			_overflowNotified = false;
+		if( size )
+			memcpy(buffer, encoded, size);
+
+		SshCrypt::Zero(encoded, sizeof(encoded));
+
+		return (int)size;
 	}
 
 private:
@@ -355,73 +441,4 @@ private:
 		_lastDrawTick = now;
 	}
 
-	int ReadInput(unsigned char *buffer, size_t capacity)
-	{
-		DrawIfDue();
-		if( !g_terminal.Ok() )
-			return -2;
-
-		int poll = _keys.Poll();
-		if( poll == -1 )
-			return -1;
-		if( poll == 1 && !_overflowNotified )
-		{
-			printf("\a");
-			fflush(stdout);
-			_overflowNotified = true;
-		}
-
-		if( capacity == 0 )
-			return 0; // command-only probe; never dereference buffer
-
-		size_t count = g_terminal.ReadReply(buffer, capacity);
-		if( count )
-			return (int)count;
-		if( _mouseReportLength )
-			return FlushMouse(buffer, capacity);
-
-		if( g_transport.TakeCtrlc() )
-		{
-			buffer[0] = 3;
-			return 1;
-		}
-		BiosKeyBuffer::Key key;
-		if( !_keys.Peek(key) )
-			return ReadMouse(buffer, capacity);
-
-		int ascii = KeyAscii(key.code);
-		unsigned char encoded[12];
-		size_t size = 0;
-		bool translated = false;
-
-		// Encode BEFORE removing the key: tiny SSH channel windows can
-		// accommodate fewer bytes than an xterm escape sequence.
-		if( ascii == 0 || ascii == 0xE0 )
-		{
-			size = g_terminal.KeyToVt(key.code, key.modifiers, encoded, sizeof(encoded));
-			// E0 is also a printable OEM byte (Alt+Numpad) if the BIOS
-			// supplies no scan code. Only discard unknown extended scans.
-			if( ascii == 0 || size > 1u || (ascii == 0xE0 && size == 0 && (key.code & 0xFF00u) != 0) )
-				translated = true;
-		}
-		if( !translated )
-		{
-			if( ascii >= 128 )
-				size = DosOemToUtf8((unsigned char)ascii, encoded);
-			else
-				size = g_terminal.KeyToVt(key.code, key.modifiers, encoded, sizeof(encoded));
-		}
-		if( size > capacity )
-			return 0; // Wait for SSH WINDOW_ADJUST; keep this key.
-
-		_keys.Pop();
-		if( _keys.Empty() )
-			_overflowNotified = false;
-		if( size )
-			memcpy(buffer, encoded, size);
-
-		SshCrypt::Zero(encoded, sizeof(encoded));
-
-		return (int)size;
-	}
 };
