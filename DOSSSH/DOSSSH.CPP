@@ -22,6 +22,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <dos.h>
+#include <io.h>
 #include <mem.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -53,6 +54,7 @@
 char g_hostArg[HOSTNAME_MAX_LEN];
 uint16_t g_portArg;
 static char s_userArg[USERNAME_MAX_LEN];
+static const char *s_identityArg = NULL;
 static bool s_debugArg = false;
 
 MtcpTransport g_transport;
@@ -106,6 +108,7 @@ static bool ParseArgs(int argc, char *argv[])
 
 	g_hostArg[0] = '\0';
 	s_userArg[0] = '\0';
+	s_identityArg = NULL;
 	g_portArg = SSH_DEFAULT_PORT;
 	s_debugArg = false;
 
@@ -118,6 +121,12 @@ static bool ParseArgs(int argc, char *argv[])
 
 		if( strcmp(arg, "-debug") == 0 )
 			s_debugArg = true;
+		else if( strcmp(arg, "-i") == 0 )
+		{
+			if( s_identityArg || i > argc - 2 || !argv[i+1][0] || argv[i+1][0] == '-' )
+				return false;
+			s_identityArg = argv[++i];
+		}
 		else if( strcmp(arg, "-u") == 0 )
 		{
 			if( i > argc - 2 )
@@ -240,7 +249,7 @@ static int SshRun(const char *programPath)
 	Log('I', "Auth user=%s", s_username);
 	{
 		SshAuthenticator authenticator(s_session, s_rng, s_username, TIMER_SECS_TO_TICKS(30));
-		if( !authenticator.Login() )
+		if( !authenticator.Login(s_identityArg) )
 		{
 			Log('E', "Authentication failed: %s", g_sshReason);
 			return 1;
@@ -332,10 +341,10 @@ int main(int argc, char *argv[])
 
 	if( !ParseArgs(argc, argv) )
 	{
-		printf("Usage: DOSSSH <host[:port]> [-u user] [-debug]\n");
+		printf("Usage: DOSSSH <host[:port]> [-u user] [-i file] [-debug]\n");
 		printf("  host[:port]  DNS hostname or IPv4 address (default port 22)\n");
 		printf("  -u user      Login name (prompted if omitted)\n");
-		printf("  Password is always prompted without echo after host verification.\n");
+		printf("  -i file      Unencrypted OpenSSH Ed25519 private key\n");
 		printf("  -debug       Write SSH events, network counters and SECRET keys to DOSSSH.LOG\n");
 		printf("\n");
 		printf("First connection: verify the fingerprint, then type yes.\n");
@@ -343,6 +352,19 @@ int main(int argc, char *argv[])
 		printf("Trust + RNG state: C:\\DOSSSH.DAT (or program drive).\n");
 		printf("Alt+X disconnects from the remote shell.\n");
 		return 1;
+	}
+
+	if( s_identityArg )
+	{
+		FILE *file = fopen(s_identityArg, "rb");
+		bool ok = file != NULL && !isatty(fileno(file));
+		if( file && fclose(file) != 0 )
+			ok = false;
+		if( !ok )
+		{
+			printf("Cannot open private key file: %s\n", s_identityArg);
+			return 1;
+		}
 	}
 
 	InitDosCharset();

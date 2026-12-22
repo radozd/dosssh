@@ -1567,6 +1567,136 @@ bool SshCurve::VerifyEd25519(const unsigned char *publicKey, const unsigned char
 	return bad == 0;
 }
 
+/* Signed radix 16 as in ref10. Build just B..8B on the stack instead of
+ * keeping a full basepoint table in conventional memory. Both input scalars
+ * have bit 255 clear. Never use the variable-time verification path here. */
+static void GeScalarMultBase(unsigned char result[32], const unsigned char scalar[32])
+{
+	GroupP3 u;
+	u.X.Zero();
+	u.Y.One();
+	u.Z.One();
+	u.T.Zero();
+
+	GroupP1P1 t;
+	GroupCached table[8];
+	for( int i = 0; i < 8; i++ )
+	{
+		GeMixedAdd(&t, &u, &Bi[0]);
+		GeP1P1ToP3(&u, &t);
+		GeP3ToCached(&table[i], &u);
+	}
+
+	signed char digits[64];
+	int carry = 0;
+	for( int i = 0; i < 63; i++ )
+	{
+		int d = ((scalar[i / 2] >> (4 * (i & 1))) & 15) + carry;
+		carry = (d + 8) >> 4;
+		digits[i] = (signed char)(d - 16 * carry);
+	}
+	digits[63] = (signed char)((scalar[31] >> 4) + carry);
+
+	GroupCached q;
+	GroupP2 r;
+	GeP2Zero(&r);
+	FieldElement negative;
+	for( int i = 63; i >= 0; i-- )
+	{
+		for( int j = 0; j < 4; j++ )
+		{
+			GeP2Double(&t, &r);
+			if( j != 3 )
+				GeP1P1ToP2(&r, &t);
+		}
+		GeP1P1ToP3(&u, &t);
+
+		// Start at the identity and scan every entry, including for digit zero.
+		int sign = ((unsigned char)digits[i]) >> 7;
+		int index = (digits[i] ^ -sign) + sign;
+		q.YplusX.One();
+		q.YminusX.One();
+		q.Z.One();
+		q.T2d.Zero();
+		for( int j = 0; j < 8; j++ )
+		{
+			long mask = ((index ^ (j + 1)) - 1) >> 8;
+			for( int k = 0; k < 10; k++ )
+			{
+				q.YplusX.v[k] ^= mask & (q.YplusX.v[k] ^ table[j].YplusX.v[k]);
+				q.YminusX.v[k] ^= mask & (q.YminusX.v[k] ^ table[j].YminusX.v[k]);
+				q.Z.v[k] ^= mask & (q.Z.v[k] ^ table[j].Z.v[k]);
+				q.T2d.v[k] ^= mask & table[j].T2d.v[k];
+			}
+		}
+		q.YplusX.ConditionalSwap(&q.YminusX, sign);
+		negative.Neg(&q.T2d);
+		q.T2d.ConditionalSwap(&negative, sign);
+		GeAdd(&t, &u, &q);
+		GeP1P1ToP2(&r, &t);
+	}
+	GeToBytes(result, &r);
+	SshCrypt::Zero(digits, sizeof(digits));
+	SshCrypt::Zero(&negative, sizeof(negative));
+	SshCrypt::Zero(&q, sizeof(q));
+	SshCrypt::Zero(&u, sizeof(u));
+	SshCrypt::Zero(&t, sizeof(t));
+	SshCrypt::Zero(&r, sizeof(r));
+}
+
+bool SshCurve::SignEd25519(const unsigned char seed[32], const unsigned char publicKey[32],
+	const unsigned char *message, size_t messageLength, unsigned char signature[64])
+{
+	unsigned char a[64], derived[32];
+	Sha512State::Simple(seed, 32, a);
+	a[0] &= 248;
+	a[31] = (a[31] & 63) | 64;
+
+	// Never sign with an unchecked public key supplied by the file.
+	GeScalarMultBase(derived, a);
+	if( !SshCrypt::Equal(derived, publicKey, 32) )
+	{
+		SshCrypt::Zero(a, sizeof(a));
+		return false;
+	}
+
+	Sha512State hash;
+	unsigned char r[64], h[64];
+	hash.Init();
+	hash.Bytes(a + 32, 32);
+	hash.Bytes(message, messageLength);
+	hash.Final(r);
+	ScReduce(r);
+	GeScalarMultBase(signature, r);
+
+	hash.Init();
+	hash.Bytes(signature, 32);
+	hash.Bytes(derived, 32);
+	hash.Bytes(message, messageLength);
+	hash.Final(h);
+	ScReduce(h);
+
+	// S = (r + h*a) mod L. Each byte product plus carry fits a DOS unsigned int.
+	memset(r + 32, 0, 32);
+	for( int i = 0; i < 32; i++ )
+	{
+		unsigned int carry = 0;
+		for( int j = 0; j < 32; j++ )
+		{
+			carry += r[i + j] + (unsigned int)h[i] * a[j];
+			r[i + j] = (unsigned char)carry;
+			carry >>= 8;
+		}
+		r[i + 32] = (unsigned char)carry;
+	}
+	ScReduce(r);
+	memcpy(signature + 32, r, 32);
+	SshCrypt::Zero(a, sizeof(a));
+	SshCrypt::Zero(r, sizeof(r));
+	SshCrypt::Zero(h, sizeof(h));
+	return true;
+}
+
 /* FIPS 197 AES-128 key expansion and forward rounds. Counter mode applies
  * the forward cipher for both directions (RFC 4344). */
 static const unsigned char SshSbox[256] = {

@@ -70,9 +70,18 @@ public:
 	SshAuthenticator(SSHSCAN_Session &session, SSHCRYPT_RNG &rng,
 		const char *username, unsigned long timeout);
 	~SshAuthenticator();
-	bool Login();
+	bool Login(const char *identity);
 
 private:
+	enum AuthState
+	{
+		AUTH_NONE,
+		AUTH_PASSWORD,
+		AUTH_INTERACTIVE,
+		AUTH_KEY_PROBE,
+		AUTH_KEY_SIGNED
+	};
+
 	SSHSCAN_Session &_session;
 	SSHCRYPT_RNG &_rng;
 	const char *_username;
@@ -84,7 +93,8 @@ private:
 	bool Complete();
 	bool SendRequest(const char *method);
 	bool ValidResponse(const char *answer);
-	int WaitResult(bool interactive);
+	int WaitResult(AuthState state, const unsigned char *key = NULL);
+	int SendPublicKey(const char *identity);
 	int SendPassword();
 	int SendInteractive();
 	bool AnswerChallenge(const unsigned char *packet, size_t length);

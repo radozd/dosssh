@@ -52,6 +52,7 @@ static unsigned char s_clientKex[512];
 // Separate TX buffer: live RX frames may be only partially received.
 static unsigned char s_sshTxFrame[1536];
 static unsigned char s_sshMessage[1024];
+static const char s_sshBase64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 // -1 means a timeout or transport failure.
 static int ReadIdentByte(unsigned long start, unsigned long deadline)
@@ -468,6 +469,7 @@ public:
 	}
 
 	bool Done() const { return _offset == _size; }
+	size_t Remaining() const { return _size - _offset; }
 
 	bool U32(unsigned long &value)
 	{
@@ -630,7 +632,7 @@ SshAuthenticator::~SshAuthenticator()
 	SshCrypt::Zero(s_sshMessage, sizeof(s_sshMessage));
 }
 
-bool SshAuthenticator::Login()
+bool SshAuthenticator::Login(const char *identity)
 {
 	if( !_rng.IsInitialized() || !_username || !_timeout || _timeout >= 0x80000000ul )
 	{
@@ -646,14 +648,24 @@ bool SshAuthenticator::Login()
 		if( (unsigned char)_username[i] <= 32 || (unsigned char)_username[i] == 127 )
 			return false;
 
-	if( !SendRequest("none") )
-		return false;
-
-	int result = WaitResult(false);
+	int result;
+	if( identity )
+		result = SendPublicKey(identity);
+	else
+	{
+		if( !SendRequest("none") )
+			return false;
+		result = WaitResult(AUTH_NONE);
+	}
 	if( result == 1 )
 		return Complete();
 	if( result != 0 )
 		return false;
+	if( identity && !_partial )
+	{
+		g_sshReason = "Public key rejected";
+		return false;
+	}
 
 	int password_attempts = 0;
 	int interactive_attempts = 0;
@@ -739,7 +751,7 @@ bool SshAuthenticator::ValidResponse(const char *answer)
 	return true;
 }
 
-int SshAuthenticator::WaitResult(bool interactive)
+int SshAuthenticator::WaitResult(AuthState state, const unsigned char *key)
 {
 	for( int i = 0; i < 32; i++ )
 	{
@@ -749,17 +761,29 @@ int SshAuthenticator::WaitResult(bool interactive)
 		if( packet == NULL )
 			return -1;
 
-		if( length == 1 && packet[0] == 52 )
+		if( length == 1 && packet[0] == 52 && state != AUTH_KEY_PROBE )
 			return 1;
 		if( packet[0] == 53 )
 			continue;
-		if( packet[0] == 60 && interactive )
+		if( packet[0] == 60 && state == AUTH_KEY_PROBE )
+		{
+			// SSH_MSG_USERAUTH_PK_OK must echo the exact algorithm and key.
+			SshScanReader reply(packet, length, 1);
+			size_t name_size, blob_size;
+			const unsigned char *name = reply.String(name_size);
+			const unsigned char *blob = reply.String(blob_size);
+			if( !key || !name || !SshScanIs(name, name_size, "ssh-ed25519") ||
+				!blob || blob_size != 51 || memcmp(blob, key, 51) != 0 || !reply.Done() )
+				return -1;
+			return 2;
+		}
+		if( packet[0] == 60 && state == AUTH_INTERACTIVE )
 		{
 			if( !AnswerChallenge(packet, length) )
 				return -1;
 			return 2;
 		}
-		if( packet[0] == 60 )
+		if( packet[0] == 60 && state == AUTH_PASSWORD )
 		{
 			g_sshReason = "Server requested an unsupported password change";
 			return -1;
@@ -786,6 +810,218 @@ int SshAuthenticator::WaitResult(bool interactive)
 	return -1;
 }
 
+// Decode one OpenSSH private key in place. The armor and the decoded
+// secret share the authentication buffer and are wiped together.
+static size_t DecodeIdentity(unsigned char *data, size_t length)
+{
+	static const char begin[] = "-----BEGIN OPENSSH PRIVATE KEY-----";
+	static const char end[] = "-----END OPENSSH PRIVATE KEY-----";
+	while( length && (data[length - 1] == '\r' || data[length - 1] == '\n') )
+		length--;
+	if( length < sizeof(begin) + sizeof(end) || memcmp(data, begin, sizeof(begin) - 1) != 0 )
+		return 0;
+	length -= sizeof(end) - 1;
+	if( memcmp(data + length, end, sizeof(end) - 1) != 0 || data[length - 1] != '\n' )
+		return 0;
+
+	size_t start = sizeof(begin) - 1;
+	if( data[start] == '\r' )
+		start++;
+	if( data[start++] != '\n' )
+		return 0;
+
+	size_t used = 0;
+	unsigned int value = 0;
+	int bits = 0, padding = 0;
+	for( size_t i = start; i < length; i++ )
+	{
+		unsigned char ch = data[i];
+		if( ch == '\r' && i + 1 < length && data[i + 1] == '\n' )
+			continue;
+		if( ch == '\n' )
+			continue;
+		if( ch == '=' )
+		{
+			if( ++padding > 2 )
+				return 0;
+			continue;
+		}
+		const char *digit = strchr(s_sshBase64, ch);
+		if( !ch || !digit || padding )
+			return 0;
+		value = (value << 6) | (unsigned int)(digit - s_sshBase64);
+		bits += 6;
+		if( bits >= 8 )
+		{
+			bits -= 8;
+			data[used++] = (unsigned char)(value >> bits);
+		}
+	}
+	if( bits != 2 * padding || (value & ((1u << bits) - 1u)) != 0 )
+		return 0;
+	return used;
+}
+
+class SshIdentity
+{
+public:
+	~SshIdentity() { SshCrypt::Zero(_seed, sizeof(_seed)); }
+	bool Load(const char *path);
+	const unsigned char *Blob() const { return _blob; }
+	void Request(SshScanWriter &writer, const char *username, bool sign) const;
+	bool Sign(const unsigned char *message, size_t length, unsigned char signature[64]);
+
+private:
+	unsigned char _blob[51];
+	unsigned char _seed[32];
+	bool Parse(const unsigned char *data, size_t length);
+};
+
+bool SshIdentity::Load(const char *path)
+{
+	g_sshReason = "Cannot read private key file";
+	FILE *file = fopen(path, "rb");
+	if( file == NULL )
+		return false;
+
+	setbuf(file, NULL);
+	size_t size = fread(s_sshMessage, 1, sizeof(s_sshMessage), file);
+	bool ok = !ferror(file);
+	if( fclose(file) != 0 )
+		ok = false;
+	if( ok )
+	{
+		g_sshReason = "Invalid OpenSSH Ed25519 private key";
+		if( size == sizeof(s_sshMessage) )
+		{
+			g_sshReason = "Private key file too large";
+			ok = false;
+		}
+		else
+		{
+			size = DecodeIdentity(s_sshMessage, size);
+			ok = Parse(s_sshMessage, size);
+		}
+	}
+	SshCrypt::Zero(s_sshMessage, sizeof(s_sshMessage));
+	return ok;
+}
+
+bool SshIdentity::Parse(const unsigned char *data, size_t length)
+{
+	static const char magic[] = "openssh-key-v1";
+	if( length < sizeof(magic) || memcmp(data, magic, sizeof(magic)) != 0 )
+		return false;
+
+	SshScanReader outer(data, length, sizeof(magic));
+	size_t size;
+	const unsigned char *cipher = outer.String(size);
+	if( !cipher )
+		return false;
+	if( !SshScanIs(cipher, size, "none") )
+	{
+		g_sshReason = "Encrypted private keys are not supported";
+		return false;
+	}
+	const unsigned char *kdf = outer.String(size);
+	unsigned long count;
+	if( !kdf || !SshScanIs(kdf, size, "none") || !outer.String(size) || size != 0 ||
+		!outer.U32(count) || count != 1 )
+		return false;
+
+	const unsigned char *key = outer.String(size);
+	if( !key || size != sizeof(_blob) || memcmp(key, "\0\0\0\013ssh-ed25519\0\0\0\040", 19) != 0 )
+		return false;
+	const unsigned char *block = outer.String(size);
+	if( !block || !outer.Done() || size % 8 != 0 )
+		return false;
+
+	SshScanReader inner(block, size);
+	unsigned long check1, check2;
+	if( !inner.U32(check1) || !inner.U32(check2) || check1 != check2 )
+		return false;
+	const unsigned char *type = inner.String(size);
+	if( !type || !SshScanIs(type, size, "ssh-ed25519") )
+		return false;
+	const unsigned char *pub = inner.String(size);
+	if( !pub || size != 32 || memcmp(pub, key + 19, 32) != 0 )
+		return false;
+	const unsigned char *secret = inner.String(size);
+	if( !secret || size != 64 || memcmp(secret + 32, pub, 32) != 0 )
+		return false;
+
+	if( !inner.String(size) || inner.Remaining() > 7 ) // comment, then padding
+		return false;
+	const unsigned char *pad = data + length - inner.Remaining();
+	for( size_t i = 0; i < inner.Remaining(); i++ )
+		if( pad[i] != i + 1 )
+			return false;
+
+	memcpy(_blob, key, sizeof(_blob));
+	memcpy(_seed, secret, sizeof(_seed));
+	return true;
+}
+
+void SshIdentity::Request(SshScanWriter &writer, const char *username, bool sign) const
+{
+	writer.Begin(50);
+	writer.Literal(username);
+	writer.Literal("ssh-connection");
+	writer.Literal("publickey");
+	writer.Byte(sign ? 1 : 0);
+	writer.Literal("ssh-ed25519");
+	writer.String(_blob, sizeof(_blob));
+}
+
+bool SshIdentity::Sign(const unsigned char *message, size_t length, unsigned char signature[64])
+{
+	LongOp sign_op("Ed25519 sign");
+	bool ok = SshCurve::SignEd25519(_seed, _blob + 19, message, length, signature);
+	SshCrypt::Zero(_seed, sizeof(_seed));
+	return ok;
+}
+
+int SshAuthenticator::SendPublicKey(const char *identity)
+{
+	SshIdentity key;
+	if( !key.Load(identity) )
+		return -1;
+
+	SshScanWriter writer;
+	key.Request(writer, _username, false);
+	g_sshReason = "Cannot offer public key";
+	if( !SshScanSendSecure(_session, _rng, writer, _timeout) )
+		return -1;
+	int result = WaitResult(AUTH_KEY_PROBE, key.Blob());
+	if( result != 2 )
+	{
+		if( result == 0 )
+			g_sshReason = "Public key rejected";
+		return -1;
+	}
+
+	// RFC 4252 section 7: string session identifier, then the exact request.
+	key.Request(writer, _username, true);
+	unsigned char message[256], signature[64];
+	g_sshReason = "Invalid public key request";
+	if( !writer.Good() || writer.Size() > sizeof(message) - 36 )
+		return -1;
+	memcpy(message, "\0\0\0\040", 4);
+	memcpy(message + 4, _session.sessionId, 32);
+	memcpy(message + 36, s_sshMessage, writer.Size());
+	g_sshReason = "Private key does not match public key";
+	if( !key.Sign(message, 36 + writer.Size(), signature) )
+		return -1;
+
+	writer.U32(83); // string "ssh-ed25519" + string signature
+	writer.Literal("ssh-ed25519");
+	writer.String(signature, sizeof(signature));
+	g_sshReason = "Cannot send signed public key request";
+	if( !SshScanSendSecure(_session, _rng, writer, _timeout) )
+		return -1;
+	return WaitResult(AUTH_KEY_SIGNED);
+}
+
 int SshAuthenticator::SendPassword()
 {
 	g_sshReason = "Password entry cancelled";
@@ -809,7 +1045,7 @@ int SshAuthenticator::SendPassword()
 	g_sshReason = "Cannot transmit encrypted password";
 	bool sent = SshScanSendSecure(_session, _rng, writer, _timeout);
 	SshCrypt::Zero(s_sshMessage, writer.Size());
-	return sent ? WaitResult(false) : -1;
+	return sent ? WaitResult(AUTH_PASSWORD) : -1;
 }
 
 int SshAuthenticator::SendInteractive()
@@ -828,7 +1064,7 @@ int SshAuthenticator::SendInteractive()
 
 	for( int i = 0; i < 8; i++ )
 	{
-		int result = WaitResult(true);
+		int result = WaitResult(AUTH_INTERACTIVE);
 		if( result != 2 )
 			return result;
 	}
@@ -1759,9 +1995,6 @@ bool SshScanShell(SSHSCAN_Session &session, SSHCRYPT_RNG &rng,
 		g_transport.Pump();
 	}
 }
-
-// The SHA256 fingerprint uses OpenSSH's unpadded base64 representation.
-static const char s_sshBase64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 // Exactly 32 input bytes give 43 unpadded base64 characters.
 static void SshScanBase64(const unsigned char digest[32], char out[44])

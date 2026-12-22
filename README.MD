@@ -32,7 +32,7 @@ suite.
 
 - SSHv2 terminal with VT100/xterm-style screen emulation, sufficient for
   Midnight Commander and common command-line utilities
-- password and keyboard-interactive authentication
+- Ed25519 public-key, password and keyboard-interactive authentication
 - Ed25519 host key verification, with remembered trusted keys
 - encrypted sessions with automatic rekeying
 - UTF-8 support for DOS code pages 437, 850, 858, 852 and 866
@@ -57,11 +57,28 @@ DOSSSH.EXE 192.168.1.1 -u root
 Command line:
 
 ```text
-DOSSSH <host[:port]> [-u user] [-debug]
+DOSSSH <host[:port]> [-u user] [-i file] [-debug]
 ```
 
-The default port is 22. Omit `-u` to enter the username at the prompt. The
-password is always entered interactively. Press **Alt+X** to disconnect.
+The default port is 22. Omit `-u` to enter the username at the prompt.
+Press **Alt+X** to disconnect.
+
+For public-key login, specify an unencrypted OpenSSH Ed25519 private key
+in the current directory or give its full path:
+
+```bat
+DOSSSH 192.168.1.1 -u root -i ROUTER.KEY
+DOSSSH 192.168.1.1 -u root -i A:\ROUTER.KEY
+```
+
+Use a separate key for DOS. On a trusted computer, run
+`ssh-keygen -t ed25519 -f ROUTER.KEY -C dos386` and leave the passphrase
+empty. Add the contents of `ROUTER.KEY.pub` to the server's `authorized_keys`.
+DOSSSH needs only `ROUTER.KEY` (under 1024 bytes). Anyone with a copy can
+use it, so keep the disk secure.
+
+With `-i`, a rejected key ends the connection. The server may still require
+a password or keyboard-interactive challenge after accepting the key.
 
 On the first connection, DOSSSH shows the server's Ed25519 fingerprint. **Check
 it against a trusted source before typing `yes`.** If a known host key changes,
@@ -108,8 +125,8 @@ checks cannot prove how much entropy was collected.
 ## Limitations
 
 DOSSSH supports `curve25519-sha256`, `ssh-ed25519`, `aes128-ctr` and
-`hmac-sha2-256`. Servers must offer these algorithms. There is no public-key
-user login, SCP, SFTP, port forwarding or SSH agent support. Terminal emulation
+`hmac-sha2-256`. Servers must offer these algorithms. There is no SCP,
+SFTP, port forwarding or SSH agent support. Terminal emulation
 covers a useful subset of VT100/xterm, not every feature.
 
 The cryptographic code has not had an independent security audit. Treat DOSSSH

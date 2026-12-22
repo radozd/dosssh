@@ -33,6 +33,8 @@ public:
 		const unsigned char *point);
 	static bool VerifyEd25519(const unsigned char *publicKey, const unsigned char *signature,
 		const unsigned char *message, size_t messageLength);
+	static bool SignEd25519(const unsigned char seed[32], const unsigned char publicKey[32],
+		const unsigned char *message, size_t messageLength, unsigned char signature[64]);
 };
 
 class SshCrypt

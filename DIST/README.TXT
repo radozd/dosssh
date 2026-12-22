@@ -20,10 +20,19 @@ Example:
   DOSSSH.EXE 192.168.1.1 -u root
 
 Usage:
-  DOSSSH <host[:port]> [-u user] [-debug]
+  DOSSSH <host[:port]> [-u user] [-i file] [-debug]
 
 Port 22 is the default. The username and password can be prompted for.
 Press Alt+X to disconnect.
+
+For public-key login use a separate, unencrypted OpenSSH Ed25519 private
+key (under 1024 bytes). Keep it secure. Anyone with a copy can use it.
+
+  DOSSSH 192.168.1.1 -u root -i ROUTER.KEY
+  DOSSSH 192.168.1.1 -u root -i A:\ROUTER.KEY
+
+A rejected key ends the connection. After accepting the key, the server
+may still ask for a password or another authentication factor.
 
 DOSSSH must collect random data for SSH. It mixes system and disk timing
 information; on first use it also tries mouse movements or irregularly
